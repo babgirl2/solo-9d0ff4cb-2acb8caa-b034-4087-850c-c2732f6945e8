@@ -13,6 +13,7 @@ import logging
 import os
 import time
 from contextlib import asynccontextmanager, suppress
+from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable, Literal
 
 import psycopg
@@ -21,6 +22,21 @@ from fastapi.responses import JSONResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from pool import AcquireTimeoutError, AsyncPool, PoolClosedError, PoolConfig
+from schema_contract import (
+    INTROSPECT_SQL,
+    TABLE,
+    ActualSchema,
+    ConfirmationStore,
+    ContractSubmission,
+    StatusResponse,
+    StoreUnavailable,
+    VerifyResponse,
+    canonical_payload,
+    compare,
+    fingerprint,
+    is_exact,
+    parse_actual,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -81,20 +97,29 @@ class Burst(BaseModel):
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    dsn = dict(
+        host=os.environ.get("PGHOST", "localhost"),
+        port=int(os.environ.get("PGPORT", "5432")),
+        dbname=os.environ.get("PGDATABASE", "demo"),
+        user=os.environ.get("PGUSER", "app"),
+        password=os.environ.get("PGPASSWORD", "app"),
+    )
     pool = AsyncPool(PoolConfig(
         size=int(os.environ.get("POOL_SIZE", "4")),
-        dsn=dict(
-            host=os.environ.get("PGHOST", "localhost"),
-            port=int(os.environ.get("PGPORT", "5432")),
-            dbname=os.environ.get("PGDATABASE", "demo"),
-            user=os.environ.get("PGUSER", "app"),
-            password=os.environ.get("PGPASSWORD", "app"),
-        ),
+        dsn=dsn,
     ))
     await pool.start()
     app.state.pool = pool
+    store = ConfirmationStore(dsn)
+    app.state.contract_store = store
+    # 启动时建表失败不应让只读查询也跟着不可用；接口会按需重试并报 503。
+    try:
+        await store.start()
+    except StoreUnavailable as exc:
+        logger.warning("contract store not ready at startup: %s", exc)
     logger.info("pool ready: %s", await pool.stats())
     yield
+    await store.close()
     await pool.close()
 
 
@@ -102,7 +127,10 @@ app = FastAPI(
     title="只读查询 API（带守护的连接池）",
     description=(
         "多个应用共享有限的 PostgreSQL 连接。支持普通 / 延时 / 报错查询，"
-        "可在 /pool/stats 查看连接池在用数、等待数等指标。"
+        "可在 /pool/stats 查看连接池在用数、等待数等指标。\n\n"
+        "另提供 items 表结构契约核验：读取实际列、类型、默认值与索引，"
+        "与值班 DBA 提交的带修订号期望结构比对；完全一致才确认该修订，"
+        "旧修订不会覆盖新修订。"
     ),
     lifespan=lifespan,
 )
@@ -130,6 +158,13 @@ async def _on_sql_failed(req: Request, exc: SqlFailed):
 async def _on_client_gone(req: Request, exc: ClientGone):
     # 客户端已经断开，响应大概率发不出去，状态码仅作记录用途。
     return JSONResponse({"error": "client_disconnected"}, status_code=499)
+
+
+@app.exception_handler(StoreUnavailable)
+async def _on_store_unavailable(req: Request, exc: StoreUnavailable):
+    return JSONResponse(
+        {"error": "contract_store_unavailable", "detail": str(exc)},
+        status_code=503)
 
 
 # ---------------------------------------------------------------- 核心执行逻辑
@@ -291,3 +326,121 @@ async def _burst_one(pool: AsyncPool, opts: Burst) -> None:
         await pool.release(conn, dirty=True)
         return
     await pool.release(conn, dirty=False)
+
+
+# ---------------------------------------------------------------- 表结构契约
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+async def _read_actual(request: Request) -> ActualSchema:
+    """经只读池读取 items 的列与索引（单条 SQL，同一快照）。"""
+
+    async def run(conn):
+        async with conn.cursor() as cur:
+            await cur.execute(INTROSPECT_SQL)
+            return {"row": await cur.fetchone()}
+
+    result = await _run_query(request, QueryOpts(), run)
+    found, columns, indexes = parse_actual(result["row"])
+    return ActualSchema(
+        table=TABLE,
+        found=found,
+        columns=columns,
+        indexes=indexes,
+        fingerprint=fingerprint(columns, indexes),
+    )
+
+
+@app.get(
+    "/schema/actual",
+    response_model=ActualSchema,
+    summary="读取 items 表的实际结构（列、类型、默认值、索引）",
+)
+async def schema_actual(request: Request):
+    """演示与核对用：可直接把这里的 columns / indexes 作为期望结构提交。"""
+    return await _read_actual(request)
+
+
+@app.post(
+    "/schema/contract/verify",
+    response_model=VerifyResponse,
+    responses={503: {"description": "确认状态存储不可用"}},
+    summary="提交期望结构并按修订号核验、确认",
+)
+async def verify_contract(request: Request, body: ContractSubmission):
+    """读取实际结构并与提交的期望结构比对。
+
+    - 有缺失 / 漂移 / 多余项：不写任何状态，已确认结果保持不变；
+    - 完全一致但修订号不新于已确认修订：不覆盖，返回 ``stale_revision``；
+    - 完全一致且修订号更新（或首次确认）：原子写入并返回 ``confirmed``。
+    """
+    actual = await _read_actual(request)
+    expected_fp = fingerprint(body.columns, body.indexes)
+    differences = compare(body, actual.columns, actual.indexes)
+    matched = is_exact(differences)
+
+    store: ConfirmationStore = request.app.state.contract_store
+    # 先读取当前确认状态：读不到就无法安全判断修订顺序，直接 503
+    # （StoreUnavailable 由全局处理器转换），绝不盲目写入。
+    try:
+        state = await store.get()
+        state_available = True
+    except StoreUnavailable:
+        state = None
+        state_available = False
+        if matched:
+            raise
+    state_updated = False
+    outcome: Literal["confirmed", "stale_revision", "mismatch"]
+
+    if not matched:
+        # 不一致时本来就不写库；状态存储不可用不影响返回差异信息。
+        outcome = "mismatch"
+    elif state is not None and body.revision <= state.revision:
+        outcome = "stale_revision"
+    else:
+        payload = canonical_payload(body.columns, body.indexes)
+        state_updated, state = await store.confirm(
+            body.revision, expected_fp, payload)
+        # 若数据库中有更新的修订抢先写入，这里 updated 为 False。
+        outcome = "confirmed" if state_updated else "stale_revision"
+
+    return VerifyResponse(
+        table=TABLE,
+        submitted_revision=body.revision,
+        actual_table_found=actual.found,
+        matched=matched,
+        outcome=outcome,
+        state_updated=state_updated,
+        state_available=state_available,
+        confirmed_revision=state.revision if state else None,
+        confirmed_at=state.confirmed_at if state else None,
+        confirmed_fingerprint=state.fingerprint if state else None,
+        expected_fingerprint=expected_fp,
+        actual_fingerprint=actual.fingerprint,
+        differences=differences,
+        checked_at=_now(),
+    )
+
+
+@app.get(
+    "/schema/contract/status",
+    response_model=StatusResponse,
+    responses={503: {"description": "确认状态存储不可用"}},
+    summary="查询当前已确认的结构契约（重启后仍可查询）",
+)
+async def contract_status(request: Request):
+    store: ConfirmationStore = request.app.state.contract_store
+    state = await store.get()
+    if state is None:
+        return StatusResponse(table=TABLE, confirmed=False)
+    return StatusResponse(
+        table=TABLE,
+        confirmed=True,
+        revision=state.revision,
+        confirmed_at=state.confirmed_at,
+        fingerprint=state.fingerprint,
+        contract=state.contract,
+    )
